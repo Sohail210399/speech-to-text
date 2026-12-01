@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Real-time Transcription</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; }
+  h1, h2 { margin-bottom: 8px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 20px; }
+  button { padding: 8px 14px; border: 0; border-radius: 6px; cursor: pointer; background: #2563eb; color: #fff; }
+  button.red { background: #dc2626; }
+  button.grey { background: #6b7280; }
+  button:disabled { opacity: .5; cursor: default; }
+  #live { min-height: 80px; padding: 10px; background: #f3f4f6; border-radius: 6px; margin-top: 12px; white-space: pre-wrap; }
+  input, textarea { width: 100%; padding: 8px; margin: 4px 0 10px; box-sizing: border-box; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid #eee; vertical-align: top; }
+  td.actions { white-space: nowrap; }
+  #status { margin-left: 10px; color: #6b7280; }
+</style>
+</head>
+<body>
+<h1>Real-time Transcription</h1>
+
+<div class="card">
+  <h2>Speak</h2>
+  <button id="startBtn">Start</button>
+  <button id="stopBtn" class="red" disabled>Stop &amp; Save</button>
+  <span id="status">Idle</span>
+  <div id="live"></div>
+</div>
+
+<div class="card">
+  <h2 id="formTitle">Add / Edit Transcription</h2>
+  <input type="hidden" id="editId">
+  <label>Title</label>
+  <input id="title">
+  <label>Text</label>
+  <textarea id="text" rows="4"></textarea>
+  <label>Language</label>
+  <input id="language">
+  <button id="saveBtn">Save</button>
+  <button id="clearBtn" class="grey">Clear</button>
+</div>
+
+<div class="card">
+  <h2>History</h2>
+  <table>
+    <thead><tr><th>Title</th><th>Text</th><th>Lang</th><th>Created</th><th></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
+
+<script>
+const API = '/api/transcriptions';
+const SEGMENT_MS = 4000;
+const $ = id => document.getElementById(id);
+
+let ws, stream, recorder, running = false, pending = 0, transcript = '', lastLang = '';
+
+/* ---------- Live recording ---------- */
+$('startBtn').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    alert('Microphone access is required (use HTTPS or localhost).');
+    return;
+  }
+  transcript = ''; lastLang = ''; pending = 0;
+  $('live').textContent = '';
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  ws = new WebSocket(proto + location.host + '/ws/transcribe');
+  ws.onmessage = e => {
+    pending--;
+    const m = JSON.parse(e.data);
+    if (m.text) {
+      transcript += (transcript ? ' ' : '') + m.text;
+      $('live').textContent = transcript;
+    }
+    if (m.language) lastLang = m.language;
+  };
+  ws.onopen = () => {
+    running = true;
+    $('startBtn').disabled = true;
+    $('stopBtn').disabled = false;
+    $('status').textContent = 'Listening...';
+    recordSegment();
+  };
+};
+
+function recordSegment() {
+  if (!running && !recorder) return;
+  const chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => {
+    if (chunks.length && ws.readyState === WebSocket.OPEN) {
+      pending++;
+      ws.send(new Blob(chunks, { type: 'audio/webm' }));
+    }
+    if (running) recordSegment(); else finalize();
+  };
+  recorder.start();
+  setTimeout(() => { if (recorder.state === 'recording') recorder.stop(); }, SEGMENT_MS);
+}
+
+$('stopBtn').onclick = () => {
+  running = false;
+  $('stopBtn').disabled = true;
+  $('status').textContent = 'Finishing...';
+  if (recorder && recorder.state === 'recording') recorder.stop();
+};
+
+function finalize() {
+  const wait = setInterval(async () => {
+    if (pending > 0) return;
+    clearInterval(wait);
+    stream.getTracks().forEach(t => t.stop());
+    ws.close();
+    recorder = null;
+    if (transcript.trim()) {
+      await fetch(API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Recording ' + new Date().toLocaleString(),
+          text: transcript,
+          language: lastLang
+        })
+      });
+      loadRows();
+    }
+    $('startBtn').disabled = false;
+    $('status').textContent = 'Idle';
+  }, 300);
+}
+
+/* ---------- CRUD dashboard ---------- */
+async function loadRows() {
+  const data = await (await fetch(API)).json();
+  const tbody = $('rows');
+  tbody.innerHTML = '';
+  data.forEach(t => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td></td><td></td><td></td><td></td>
+      <td class="actions">
+        <button class="grey">Edit</button>
+        <button class="red">Delete</button>
+      </td>`;
+    const c = tr.children;
+    c[0].textContent = t.title;
+    c[1].textContent = t.text;
+    c[2].textContent = t.language || '';
+    c[3].textContent = new Date(t.createdAt).toLocaleString();
+    const [editBtn, delBtn] = c[4].querySelectorAll('button');
+    editBtn.onclick = () => {
+      $('editId').value = t.id;
+      $('title').value = t.title;
+      $('text').value = t.text;
+      $('language').value = t.language || '';
+      window.scrollTo(0, 0);
+    };
+    delBtn.onclick = async () => {
+      if (!confirm('Delete this transcription?')) return;
+      await fetch(`${API}/${t.id}`, { method: 'DELETE' });
+      loadRows();
+    };
+    tbody.appendChild(tr);
+  });
+}
+
+$('saveBtn').onclick = async () => {
+  const id = $('editId').value;
+  const body = JSON.stringify({
+    title: $('title').value,
+    text: $('text').value,
+    language: $('language').value
+  });
+  if (!$('title').value.trim()) { alert('Title is required'); return; }
+  await fetch(id ? `${API}/${id}` : API, {
+    method: id ? 'PUT' : 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body
+  });
+  clearForm();
+  loadRows();
+};
+
+function clearForm() {
+  ['editId', 'title', 'text', 'language'].forEach(i => $(i).value = '');
+}
+$('clearBtn').onclick = clearForm;
+
+loadRows();
+</script>
+</body>
+</html>
